@@ -12,6 +12,8 @@
 
 </div>
 
+> **📣 GRASP has been accepted to the EMNLP 2026 Main Conference.**
+
 **GRASP** (Gated Regression-Aware Skill Proposer) learns a small,
 **regression-gated skill library** from an agent's own
 failure traces: a proposed skill is kept only when it demonstrably improves
@@ -124,20 +126,37 @@ Guide and worked references (the five baselines):
 
 ## How GRASP works
 
-Per epoch, over the dev split:
+<div align="center">
 
-1. **Rollout** the skill-aware agent on each sample and **score** it.
-2. **Propose** `K` candidate skill edits (ADD / MODIFY / REMOVE) from the
-   failing traces, grouped by failure mode.
-3. **Gate**: for each candidate, fork the library, apply it, and re-run a
-   balanced, out-of-sample **probe set**; keep the best candidate **only if** it
-   nets more fixes than regressions versus the current library — otherwise apply
-   nothing.
-4. **Monitor** on val (no learning from val); snapshot the best-val library.
+<img src="https://raw.githubusercontent.com/jomoll/GRASP/main/assets/central_illustration.png" alt="Overview of GRASP: run agent, collect episodes, propose skill edits, evaluate candidates behind a regression gate, update the skill library" width="100%">
+
+</div>
+
+After each batch of development episodes, GRASP runs one improvement cycle
+(numbers match the figure):
+
+1. **Run Agent** — roll out the skill-aware agent on each dev sample against the
+   environment and **score** every trajectory.
+2. **Collect Episodes** — partition the trajectories into **failures**, grouped
+   by mechanism-specific failure label, and **previously passing** episodes.
+3. **Propose Edits** — a skill writer proposes `K` candidate edits to the skill
+   library, each **adding**, **modifying**, or **removing** a single skill to
+   address a frequent failure mode.
+4. **Evaluate Candidates** — each candidate is applied to a forked copy of the
+   library and re-run on a **balanced held-out probe** of previously failing and
+   previously passing episodes, scored against a fresh baseline of the current
+   library. A candidate is accepted **only if** it yields a net gain,
+   `(F(c) − F₀) − (R(c) − R₀) > 0`, and introduces no new regression,
+   `R(c) ≤ R₀`. Rejected candidates leave the library unchanged.
+5. **Updated Skill Library** — the accepted edit produces a new library version,
+   which is injected into the agent's context for the next batch. The library
+   stays capacity-bounded, versioned, and reversible, and **no model parameters
+   are updated**.
 
 This regression gate is what keeps the library small and monotonically useful.
-Full description — probe construction, contrastive revision, collapse recovery,
-skill injection, and the skill file format — in
+GRASP monitors accuracy on val (no learning from val) and snapshots the best-val
+library. Full description — probe construction, contrastive revision, collapse
+recovery, skill injection, and the skill file format — in
 [`docs/method.md`](docs/method.md).
 
 ## Methods and backends
