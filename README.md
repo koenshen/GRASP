@@ -304,3 +304,32 @@ split fingerprints, model settings and per-request token usage. Full runs includ
 The `train_dev` total covers all training and validation calls. Each probe
 question in `probe_rows.jsonl` can be joined to `api_usage.jsonl` by probe
 evaluation ID, probe index and question ID.
+
+### Screening SearchQA proposals and limiting complete epochs
+
+Use the same environment and split for the following configurations:
+
+| Command | Training budget | Candidate evaluation |
+|---|---:|---|
+| `python -Bu -m benchmarks.searchqa.run` | 5 epochs (45 batches) | Original full probes |
+| `python -Bu -m benchmarks.searchqa.run --mode mild` | 5 epochs (45 batches) | Hard questions first, 4 per group |
+| `python -Bu -m benchmarks.searchqa.run --p 0.75` | 4 epochs (36 batches) | Same screening |
+| `python -Bu -m benchmarks.searchqa.run --p 0.5` | 3 epochs (27 batches) | Same screening |
+
+The budget is exactly `ceil(p * 5)` whole epochs, including the last epoch's
+ordinary 200-question validation. After that validation GRASP restores the best
+completed epoch and evaluates its library on the 1,400 test questions. The
+initial test, validation and final test keep their full sizes.
+
+For each training batch the current library answers the original comparison set
+in full. Historical correctness determines the candidate question order, frozen
+for that batch. An ordinary candidate or revision stops when it exceeds the
+regression budget or can at best tie the incumbent winner's score. Partial probes
+record the observed questions and rejection bound. Collapse recovery keeps its
+original full evaluation. The four-question group size governs which requests
+are dispatched; the run's worker setting still applies to full evaluations.
+
+To check the two configured clients and inspect the selected budget before
+training, run `python -Bu -m benchmarks.searchqa.run --p 0.5 --check-api`.
+This check sends one training question and one optimizer request. The run's
+`config.json` records the selected mode, requested fraction and epoch budget.

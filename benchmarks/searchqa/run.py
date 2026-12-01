@@ -1,10 +1,11 @@
-"""Run the original GRASP cycle or verify both model clients on two short calls."""
+"""Run the fixed SearchQA benchmark or check its configured model clients."""
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -17,6 +18,20 @@ from .task import SearchQATask
 
 BENCHMARK_DIR = Path(__file__).resolve().parent
 DEFAULT_SPLIT = Path("/mnt/sdd3/xuancheng/code/github/SkillOpt/data/searchqa_split")
+PLANNED_EPOCHS = 5
+
+
+def training_schedule(mode=None, p=None):
+    """Select whole epochs. A budget always enables candidate screening."""
+    if mode not in (None, "original", "mild"):
+        raise ValueError("Unknown SearchQA mode")
+    if p is None:
+        return mode or "original", PLANNED_EPOCHS
+    if mode == "original":
+        raise ValueError("--mode original cannot be combined with --p")
+    if not math.isfinite(p) or not 0 < p <= 1:
+        raise ValueError("--p must be in (0, 1]")
+    return f"mild_p{p:g}", math.ceil(PLANNED_EPOCHS * p)
 
 
 def required_env(name):
@@ -70,6 +85,8 @@ def evaluate_test(task, agent, workers, output_dir):
 
 
 def run(args):
+    p = getattr(args, "p", None)
+    variant, epoch_budget = training_schedule(getattr(args, "mode", None), p)
     model = required_env("OPENAI_COMPATIBLE_MODEL")
     api_key = required_env("OPENAI_COMPATIBLE_API_KEY")
     base_url = required_env("OPENAI_COMPATIBLE_BASE_URL").rstrip("/")
@@ -85,12 +102,16 @@ def run(args):
                           "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
 
     cycle = {
-        "epochs": 5, "update_every": 48, "batch_concurrency": workers,
+        "epochs": epoch_budget, "planned_epochs": PLANNED_EPOCHS, "p": p,
+        "probe_early_stop": variant != "original", "probe_screen_batch_size": 4,
+        "update_every": 48, "batch_concurrency": workers,
         "max_proposals": 1, "max_learned_skills": 10, "grpo_k": 4, "grpo_eval_n": 36,
         "run_baseline": True, "seed": 1, "optimizer_max_tokens": optimizer_limit,
         "record_probe_rows": True,
     }
-    purpose = "api-check" if args.check_api else "original"
+    purpose = variant
+    if args.check_api:
+        purpose = "api-check" if variant == "original" else f"api-check_{variant}"
     parent = args.output_root or Path.home() / (
         "searchqa-verification-runs" if args.check_api else "searchqa-original-runs"
     )
@@ -102,7 +123,7 @@ def run(args):
     revision = subprocess.check_output(["git", "-C", str(BENCHMARK_DIR), "rev-parse", "HEAD"],
                                        text=True).strip()
     save_json(run_dir / "config.json", {
-        "mode": purpose, "git_commit": revision, "splits": splits, "cycle": cycle,
+        "mode": purpose, "training_mode": variant, "git_commit": revision, "splits": splits, "cycle": cycle,
         "base_url": base_url, "model": model, "target_max_tokens": target_limit,
         "optimizer_max_tokens": optimizer_limit, "temperature": 0.0,
     })
@@ -141,6 +162,8 @@ def run(args):
             after = evaluate_test(task, runner.skill_aware_agent, workers, run_dir / "test_after")
             report = {"best_epoch": runner._best_checkpoint_label, "best_dev_em": runner._best_val_score,
                       "test_before": before, "test_after": after}
+        report.update(training_mode=variant, p=p, planned_epochs=PLANNED_EPOCHS,
+                      epoch_budget=epoch_budget, completed_epochs=0 if args.check_api else epoch_budget)
         save_json(run_dir / "summary.json", report)
         print(json.dumps(report, ensure_ascii=False), flush=True)
     finally:
@@ -149,6 +172,10 @@ def run(args):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--mode", choices=("original", "mild"),
+                        help="Default: original; mild screens candidate probes in groups of four.")
+    parser.add_argument("--p", type=float,
+                        help="Enable mild screening and run exactly ceil(p * 5) complete epochs.")
     parser.add_argument("--split-dir", type=Path, default=DEFAULT_SPLIT)
     parser.add_argument("--output-root", type=Path)
     parser.add_argument("--check-api", action="store_true",

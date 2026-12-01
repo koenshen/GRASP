@@ -48,6 +48,7 @@ except Exception:  # pragma: no cover - optional dependency
 
 from .agent import build_agent
 from .method import Method
+from .probe_screen import ProbePruned, ProbeScreen
 from .skills.agent import SkillAwareAgent
 from .skills.repository import SkillRepository
 from .skills.updater import SkillUpdater
@@ -149,6 +150,11 @@ class SkillCycleRunner:
         self.max_proposals: int = cycle_cfg.get("max_proposals", 1)
         self.max_learned_skills: int = cycle_cfg.get("max_learned_skills", 10)
         self.record_probe_rows: bool = cycle_cfg.get("record_probe_rows", False)
+        self.probe_early_stop = cycle_cfg.get("probe_early_stop", False)
+        self.probe_screen_batch_size = int(cycle_cfg.get("probe_screen_batch_size", 4))
+        if self.probe_early_stop and self.probe_screen_batch_size < 1:
+            raise ValueError("probe_screen_batch_size must be positive")
+        self._probe_history: Dict[str, List[int]] = {}  # item -> [correct, observed]
         self.grpo_k: int = cycle_cfg.get("grpo_k", 4)
         self.grpo_eval_n: int = cycle_cfg.get("grpo_eval_n", 20)
         self.run_baseline: bool = cycle_cfg.get("run_baseline", True)
@@ -205,7 +211,7 @@ class SkillCycleRunner:
         self.resume: bool = bool(config.get("_resume", False))
 
         # Best-checkpoint tracking: snapshot learned/ whenever val improves
-        self._best_val_score: float = 0.0
+        self._best_val_score: float = float("-inf") if self.probe_early_stop else 0.0
         self._best_checkpoint_label: Any = None
         self._best_skills_dir: Path = self.run_dir / "skills" / "best"
         self._progress_stream = None
@@ -306,6 +312,8 @@ class SkillCycleRunner:
             epoch_dir = self.run_dir / f"epoch_{epoch}"
             val_score_path = epoch_dir / "val_score.json"
             if self.resume and val_score_path.exists():
+                if self.probe_early_stop:
+                    self._restore_probe_history(epoch_dir)
                 try:
                     s = json.loads(val_score_path.read_text(encoding="utf-8"))["score"]
                     print(f"[Resume] Epoch {epoch} already done (val={s:.1%}), skipping")
@@ -393,6 +401,13 @@ class SkillCycleRunner:
             except Exception:
                 pass
 
+        if self.probe_early_stop:
+            # A complete dev_runs file can precede the final candidate comparison.
+            # Only a saved end-of-epoch history certifies that the edits finished.
+            if not (epoch_dir / "probe_history.json").is_file():
+                return None
+            self._restore_probe_history(epoch_dir)
+
         epoch_correct = sum(
             1 for entry in latest_by_id.values() if entry.get("is_correct") is True
         )
@@ -470,6 +485,10 @@ class SkillCycleRunner:
                 e["skill_snapshot_before"] = skill_snapshot
 
             all_entries.extend(entries)
+            if self.probe_early_stop:
+                for entry in entries:
+                    if entry["status"] != "error":
+                        self._observe_probe_answer(entry["sample_id"], entry["is_correct"])
 
             with open(dev_runs_path, "a", encoding="utf-8") as f:
                 for e in entries:
@@ -526,6 +545,10 @@ class SkillCycleRunner:
         with open(epoch_dir / "failure_taxonomy.json", "w", encoding="utf-8") as f:
             json.dump(epoch_taxonomy, f, indent=2, ensure_ascii=False)
 
+        if self.probe_early_stop:
+            tmp = epoch_dir / "probe_history.json.tmp"
+            tmp.write_text(json.dumps(self._probe_history), encoding="utf-8")
+            tmp.replace(epoch_dir / "probe_history.json")
         val_score = self._evaluate_val(epoch, epoch_dir, dev_score=dev_score)
         print(f"\n[Epoch {epoch}] Dev: {epoch_correct}/{epoch_total} "
               f"({epoch_correct/epoch_total:.1%}) | "
@@ -663,6 +686,21 @@ class SkillCycleRunner:
     # Grouped proposal ranking / best-of-K skill update
     # ------------------------------------------------------------------
 
+    def _observe_probe_answer(self, question_id, is_correct: bool) -> None:
+        counts = self._probe_history.setdefault(str(question_id), [0, 0])
+        counts[0] += int(is_correct)
+        counts[1] += 1
+
+    def _historical_accuracy(self, sample: Dict) -> float:
+        correct, observed = self._probe_history.get(str(sample["id"]), (0, 1))
+        return correct / observed
+
+    def _restore_probe_history(self, epoch_dir: Path) -> None:
+        path = epoch_dir / "probe_history.json"
+        if not path.is_file():
+            raise ValueError(f"Missing candidate-screening history for completed epoch: {path}")
+        self._probe_history = json.loads(path.read_text(encoding="utf-8"))
+
     def _grpo_skill_update(
         self,
         current_entries: List[Dict],
@@ -694,6 +732,9 @@ class SkillCycleRunner:
             probe_set, probe_failing_ids, trace_key=(epoch, update_cycle, "current")
         )
 
+        # The complete calibration is already known. All candidates, including
+        # the winner's optional revision, receive the same stable order.
+        ordered_probe = sorted(probe_set, key=self._historical_accuracy) if self.probe_early_stop else None
         skill_effectiveness = _compute_skill_effectiveness(all_entries, prev_results)
 
         # Classify failures then diagnose against current skill library
@@ -754,6 +795,29 @@ class SkillCycleRunner:
         best_stats = (0, 0, 0)
         best_regressed_traces: List[Dict] = []
 
+        def evaluate_proposal(proposal, label):
+            trace_key = (epoch, update_cycle, label)
+            if ordered_probe is None:
+                return self._eval_candidate(proposal, probe_set, probe_failing_ids,
+                                            baseline_error_ids, trace_key=trace_key)
+            screen = ProbeScreen(
+                order=ordered_probe, baseline_fixes=baseline_fixes,
+                baseline_regressions=baseline_regressions, best_adjusted=best_adjusted,
+                batch_size=self.probe_screen_batch_size, observe=self._observe_probe_answer,
+            )
+            try:
+                return self._eval_candidate(proposal, probe_set, probe_failing_ids,
+                                            baseline_error_ids, trace_key=trace_key, screen=screen)
+            except ProbePruned as pruned:
+                detail = pruned.detail
+                grpo_log.append({
+                    "proposal": proposal, "net": None, "score": None, "raw_score": None,
+                    "contrastive_revision": label == "revision", "probe_screen": detail,
+                })
+                print(f"  [ProbeScreen] {label} rejected after {detail['observed']}/"
+                      f"{detail['total']} items: {detail['reason']}")
+                return None
+
         proposal_iter = self._progress(
             unique_candidates,
             total=len(unique_candidates),
@@ -763,11 +827,10 @@ class SkillCycleRunner:
         )
         for idx, proposal in enumerate(proposal_iter):
             try:
-                raw_score, fixes, regressions, invalid_regr, regressed_traces = \
-                    self._eval_candidate(
-                        proposal, probe_set, probe_failing_ids, baseline_error_ids,
-                        trace_key=(epoch, update_cycle, f"candidate_{idx}"),
-                    )
+                result = evaluate_proposal(proposal, f"candidate_{idx}")
+                if result is None:
+                    continue
+                raw_score, fixes, regressions, invalid_regr, regressed_traces = result
             except Exception as e:
                 print(f"  [ProposalRanking] eval failed for "
                       f"{proposal.get('action')}::{proposal.get('name')}: {e}")
@@ -818,6 +881,7 @@ class SkillCycleRunner:
                 probe_set, probe_failing_ids,
                 baseline_fixes, baseline_regressions,
                 baseline_error_ids, trace_key=(epoch, update_cycle, "revision"),
+                evaluate_proposal=evaluate_proposal,
             )
             if revised is not None:
                 rev_candidate, rev_adjusted, rev_fixes, rev_regressions, rev_invalid = revised
@@ -861,10 +925,10 @@ class SkillCycleRunner:
     # Candidate evaluation helpers
     # ------------------------------------------------------------------
 
-    def _probe_rollout(self, probe_set, probe_failing_ids, trace_key, proposal=None):
+    def _probe_rollout(self, probe_set, probe_failing_ids, trace_key, proposal=None, screen=None):
         """Bind a probe evaluation to its API calls without altering the scorer."""
         if not self.record_probe_rows or trace_key is None:
-            return self._rollout
+            return self._rollout, None
 
         epoch, update_cycle, label = trace_key
         evaluation_id = f"{epoch}.{update_cycle}.{label}.{uuid4().hex}"
@@ -879,12 +943,16 @@ class SkillCycleRunner:
 
         question_ids = [sample["id"] for sample in probe_set]
         positions = {qid: index for index, qid in enumerate(question_ids)}
-        write({
+        header = {
             "record": "evaluation", "epoch": epoch, "update_cycle": update_cycle,
             "label": label, "proposal": proposal, "question_ids": question_ids,
             "previously_failed_ids": [qid for qid in question_ids if qid in probe_failing_ids],
             "current_library": self.skill_repo.load_all() if proposal is None else None,
-        })
+        }
+        if screen is not None:
+            header.update(evaluation_order=[sample["id"] for sample in screen.order],
+                          batch_size=screen.batch_size, score_to_beat=screen.best_adjusted)
+        write(header)
 
         def run(sample, agent):
             question_id = sample["id"]
@@ -903,7 +971,7 @@ class SkillCycleRunner:
                    "result": _serialisable(rollout.raw)})
             return rollout, correct
 
-        return run
+        return run, write
 
     def _eval_candidate(
         self,
@@ -911,13 +979,14 @@ class SkillCycleRunner:
         probe_set: List[Dict],
         probe_failing_ids: set,
         baseline_error_ids: set = frozenset(),
-        *, trace_key: Optional[Tuple[int, int, str]] = None,
+        *, trace_key: Optional[Tuple[int, int, str]] = None, screen=None,
     ) -> Tuple[int, int, int, int, List[Dict]]:
         """
         Fork the skill repo, apply proposal, run probe set.
         Returns (raw_score, fixes, regressions, invalid_action_regressions, regressed_traces).
         regressed_traces contains minimal log entries for samples that regressed,
-        used by the contrastive revision step.
+        used by the contrastive revision step. A screened, provably ineligible candidate
+        with unasked questions raises ProbePruned instead of returning an inexact score.
         baseline_error_ids: sample IDs that errored in the baseline run — these are
         excluded from regression counting to avoid penalising pre-existing task noise.
         """
@@ -933,61 +1002,58 @@ class SkillCycleRunner:
             invalid_action_regressions = 0
             regressed_traces: List[Dict] = []
 
-            probe_rollout = self._probe_rollout(probe_set, probe_failing_ids, trace_key, proposal)
+            probe_rollout, write_trace = self._probe_rollout(
+                probe_set, probe_failing_ids, trace_key, proposal, screen
+            )
 
             def run_probe(sample):
                 rollout, is_correct = probe_rollout(sample, forked_agent)
                 return (is_correct, rollout.status,
                         list(rollout.agent_actions or []), list(rollout.history or []))
 
+            order = probe_set if screen is None else screen.order
+            group_size = max(1, len(order)) if screen is None else screen.batch_size
             with ThreadPoolExecutor(max_workers=self.batch_concurrency) as pool:
-                futures = {pool.submit(run_probe, s): s for s in probe_set}
-                for future in self._progress(
-                    as_completed(futures),
-                    total=len(futures),
-                    desc=f"Probe {proposal.get('action')}::{proposal.get('name')}",
-                    leave=False,
-                    position=2,
-                ):
-                    sample = futures[future]
-                    probe_result = future.result()
-                    if probe_result is None:
-                        continue
-                    is_correct, status, agent_actions, history = probe_result
-                    if status == "error":
-                        if sample["id"] in baseline_error_ids:
-                            # Pre-existing task error — not attributable to this proposal.
+                for offset in range(0, len(order), group_size):
+                    block = order[offset:offset + group_size]
+                    futures = {pool.submit(run_probe, sample): sample for sample in block}
+                    for future in self._progress(
+                        as_completed(futures), total=len(futures),
+                        desc=f"Probe {proposal.get('action')}::{proposal.get('name')}",
+                        leave=False, position=2,
+                    ):
+                        sample = futures[future]
+                        is_correct, status, agent_actions, history = future.result()
+                        qid = sample["id"]
+                        if screen is not None and status != "error":
+                            screen.observe(qid, is_correct)
+                        if status == "error" and qid in baseline_error_ids:
                             continue
-                        # New error introduced by this candidate — treat as regression.
-                        was_failing = sample["id"] in probe_failing_ids
-                        if not was_failing:
+                        if qid in probe_failing_ids:
+                            fixes += int(is_correct and status != "error")
+                        elif not is_correct or status == "error":
                             regressions += 1
+                            if status == _INVALID_ACTION_STATUS:
+                                invalid_action_regressions += 1
                             regressed_traces.append({
-                                "sample_id": sample["id"],
-                                "instruction": sample.get("description", ""),
-                                "is_correct": False,
-                                "status": status,
-                                "agent_actions": agent_actions,
-                                "history": history,
+                                "sample_id": qid, "instruction": sample.get("description", ""),
+                                "is_correct": False, "status": status,
+                                "agent_actions": agent_actions, "history": history,
                                 "skill_snapshot_before": [],
                             })
-                        continue
-                    was_failing = sample["id"] in probe_failing_ids
-                    if was_failing and is_correct:
-                        fixes += 1
-                    elif not was_failing and not is_correct:
-                        regressions += 1
-                        if status == _INVALID_ACTION_STATUS:
-                            invalid_action_regressions += 1
-                        regressed_traces.append({
-                            "sample_id": sample["id"],
-                            "instruction": sample.get("description", ""),
-                            "is_correct": False,
-                            "status": status,
-                            "agent_actions": agent_actions,
-                            "history": history,
-                            "skill_snapshot_before": [],
-                        })
+                    if screen is not None:
+                        try:
+                            screen.check(offset + len(block), probe_failing_ids, fixes, regressions,
+                                         invalid_action_regressions, _INVALID_ACTION_REGRESSION_PENALTY)
+                        except ProbePruned as stopped:
+                            if write_trace is not None:
+                                write_trace({"record": "screen_stop", **stopped.detail})
+                            raise
+
+            if screen is not None and regressed_traces:
+                # Evidence for winner revision follows the original probe, independent of reranking.
+                positions = {sample["id"]: i for i, sample in enumerate(probe_set)}
+                regressed_traces.sort(key=lambda row: positions[row["sample_id"]])
 
             raw_score = (
                 fixes
@@ -1015,7 +1081,7 @@ class SkillCycleRunner:
         baseline_regressions = 0
         baseline_error_ids: set = set()
 
-        probe_rollout = self._probe_rollout(probe_set, probe_failing_ids, trace_key)
+        probe_rollout, _ = self._probe_rollout(probe_set, probe_failing_ids, trace_key)
 
         def run_one(sample):
             rollout, is_correct = probe_rollout(sample, self.skill_aware_agent)
@@ -1039,6 +1105,8 @@ class SkillCycleRunner:
                     if not was_failing:
                         baseline_regressions += 1
                     continue
+                if self.probe_early_stop and trace_key and trace_key[2] == "current":
+                    self._observe_probe_answer(sample["id"], is_correct)
                 was_failing = sample["id"] in probe_failing_ids
                 if was_failing and is_correct:
                     baseline_fixes += 1
@@ -1060,7 +1128,7 @@ class SkillCycleRunner:
         baseline_fixes: int,
         baseline_regressions: int,
         baseline_error_ids: set = frozenset(),
-        *, trace_key: Optional[Tuple[int, int, str]] = None,
+        *, trace_key: Optional[Tuple[int, int, str]] = None, evaluate_proposal=None,
     ) -> Optional[Tuple[Dict, int, int, int, int]]:
         """
         Ask the updater to revise the winning proposal to avoid regressions,
@@ -1082,9 +1150,15 @@ class SkillCycleRunner:
 
         revision = validated[0]
         try:
-            raw_score, fixes, regressions, invalid_regr, _ = self._eval_candidate(
-                revision, probe_set, probe_failing_ids, baseline_error_ids, trace_key=trace_key
-            )
+            if evaluate_proposal is not None:
+                result = evaluate_proposal(revision, "revision")
+                if result is None:
+                    return None
+            else:
+                result = self._eval_candidate(
+                    revision, probe_set, probe_failing_ids, baseline_error_ids, trace_key=trace_key
+                )
+            raw_score, fixes, regressions, invalid_regr, _ = result
             adjusted = (
                 (fixes - baseline_fixes)
                 - (regressions - baseline_regressions)
