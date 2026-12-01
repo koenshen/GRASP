@@ -37,6 +37,8 @@ from copy import deepcopy
 import sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
+from threading import Lock
+from uuid import uuid4
 from typing import Any, Dict, List, Optional, Tuple
 
 try:
@@ -50,6 +52,7 @@ from .skills.agent import SkillAwareAgent
 from .skills.repository import SkillRepository
 from .skills.updater import SkillUpdater
 from .task import Rollout, Task
+from .usage import usage_context
 
 
 _INVALID_ACTION_STATUS = "agent invalid action"
@@ -145,6 +148,7 @@ class SkillCycleRunner:
         self.batch_concurrency: int = cycle_cfg.get("batch_concurrency", 5)
         self.max_proposals: int = cycle_cfg.get("max_proposals", 1)
         self.max_learned_skills: int = cycle_cfg.get("max_learned_skills", 10)
+        self.record_probe_rows: bool = cycle_cfg.get("record_probe_rows", False)
         self.grpo_k: int = cycle_cfg.get("grpo_k", 4)
         self.grpo_eval_n: int = cycle_cfg.get("grpo_eval_n", 20)
         self.run_baseline: bool = cycle_cfg.get("run_baseline", True)
@@ -173,15 +177,19 @@ class SkillCycleRunner:
 
         # Updater uses a separate agent — optionally at higher temperature for diversity.
         proposal_temp = cycle_cfg.get("proposal_temperature")
-        if proposal_temp is not None:
+        optimizer_limit = cycle_cfg.get("optimizer_max_tokens")
+        if proposal_temp is not None or optimizer_limit is not None:
             proposal_agent_cfg = deepcopy(config["agent"])
             params = proposal_agent_cfg.setdefault("parameters", {})
-            if isinstance(params.get("body"), dict):
-                params["body"]["temperature"] = proposal_temp
-            else:
-                params["temperature"] = proposal_temp
+            request_params = params["body"] if isinstance(params.get("body"), dict) else params
+            if proposal_temp is not None:
+                request_params["temperature"] = proposal_temp
+                print(f"[SkillCycle] proposal agent temperature: {proposal_temp}")
+            if optimizer_limit is not None:
+                request_params["max_tokens"] = int(optimizer_limit)
+            if params.get("usage_ledger") is not None:
+                params["usage_role"] = "optimizer"
             proposal_agent = build_agent(proposal_agent_cfg)
-            print(f"[SkillCycle] proposal agent temperature: {proposal_temp}")
         else:
             proposal_agent = base_agent
         self.updater = SkillUpdater(
@@ -601,7 +609,7 @@ class SkillCycleRunner:
             return None
 
         baseline_fixes, baseline_regressions, baseline_error_ids = self._run_baseline_probe(
-            probe_set, probe_failing_ids
+            probe_set, probe_failing_ids, trace_key=(epoch, update_cycle, "recovery_current")
         )
 
         removal_proposal = {
@@ -612,7 +620,8 @@ class SkillCycleRunner:
         }
         try:
             _, fixes, regressions, invalid_regr, _ = self._eval_candidate(
-                removal_proposal, probe_set, probe_failing_ids, baseline_error_ids
+                removal_proposal, probe_set, probe_failing_ids, baseline_error_ids,
+                trace_key=(epoch, update_cycle, "recovery_removal"),
             )
             adjusted = (
                 (fixes - baseline_fixes)
@@ -682,7 +691,7 @@ class SkillCycleRunner:
 
         # Baseline probe: run with current skills to calibrate fix/regression counts
         baseline_fixes, baseline_regressions, baseline_error_ids = self._run_baseline_probe(
-            probe_set, probe_failing_ids
+            probe_set, probe_failing_ids, trace_key=(epoch, update_cycle, "current")
         )
 
         skill_effectiveness = _compute_skill_effectiveness(all_entries, prev_results)
@@ -752,10 +761,13 @@ class SkillCycleRunner:
             leave=False,
             position=1,
         )
-        for proposal in proposal_iter:
+        for idx, proposal in enumerate(proposal_iter):
             try:
                 raw_score, fixes, regressions, invalid_regr, regressed_traces = \
-                    self._eval_candidate(proposal, probe_set, probe_failing_ids, baseline_error_ids)
+                    self._eval_candidate(
+                        proposal, probe_set, probe_failing_ids, baseline_error_ids,
+                        trace_key=(epoch, update_cycle, f"candidate_{idx}"),
+                    )
             except Exception as e:
                 print(f"  [ProposalRanking] eval failed for "
                       f"{proposal.get('action')}::{proposal.get('name')}: {e}")
@@ -805,7 +817,7 @@ class SkillCycleRunner:
                 best_candidate, best_regressed_traces,
                 probe_set, probe_failing_ids,
                 baseline_fixes, baseline_regressions,
-                baseline_error_ids,
+                baseline_error_ids, trace_key=(epoch, update_cycle, "revision"),
             )
             if revised is not None:
                 rev_candidate, rev_adjusted, rev_fixes, rev_regressions, rev_invalid = revised
@@ -849,12 +861,57 @@ class SkillCycleRunner:
     # Candidate evaluation helpers
     # ------------------------------------------------------------------
 
+    def _probe_rollout(self, probe_set, probe_failing_ids, trace_key, proposal=None):
+        """Bind a probe evaluation to its API calls without altering the scorer."""
+        if not self.record_probe_rows or trace_key is None:
+            return self._rollout
+
+        epoch, update_cycle, label = trace_key
+        evaluation_id = f"{epoch}.{update_cycle}.{label}.{uuid4().hex}"
+        trace_path = self.run_dir / "probe_rows.jsonl"
+        write_lock = Lock()
+
+        def write(fields):
+            record = {"probe_evaluation_id": evaluation_id, **fields}
+            line = json.dumps(record, ensure_ascii=False) + "\n"
+            with write_lock, trace_path.open("a", encoding="utf-8") as stream:
+                stream.write(line)
+
+        question_ids = [sample["id"] for sample in probe_set]
+        positions = {qid: index for index, qid in enumerate(question_ids)}
+        write({
+            "record": "evaluation", "epoch": epoch, "update_cycle": update_cycle,
+            "label": label, "proposal": proposal, "question_ids": question_ids,
+            "previously_failed_ids": [qid for qid in question_ids if qid in probe_failing_ids],
+            "current_library": self.skill_repo.load_all() if proposal is None else None,
+        })
+
+        def run(sample, agent):
+            question_id = sample["id"]
+            index = positions[question_id]
+            with usage_context(probe_evaluation_id=evaluation_id, probe_index=index,
+                               question_id=question_id):
+                try:
+                    rollout, correct = self._rollout(sample, agent)
+                except Exception as error:
+                    write({"record": "question", "question_id": question_id,
+                           "probe_index": index, "status": "error", "correct": None,
+                           "error_type": type(error).__name__})
+                    raise
+            write({"record": "question", "question_id": question_id, "probe_index": index,
+                   "correct": correct, "status": rollout.status, "answer": rollout.answer,
+                   "result": _serialisable(rollout.raw)})
+            return rollout, correct
+
+        return run
+
     def _eval_candidate(
         self,
         proposal: Dict,
         probe_set: List[Dict],
         probe_failing_ids: set,
         baseline_error_ids: set = frozenset(),
+        *, trace_key: Optional[Tuple[int, int, str]] = None,
     ) -> Tuple[int, int, int, int, List[Dict]]:
         """
         Fork the skill repo, apply proposal, run probe set.
@@ -876,8 +933,10 @@ class SkillCycleRunner:
             invalid_action_regressions = 0
             regressed_traces: List[Dict] = []
 
+            probe_rollout = self._probe_rollout(probe_set, probe_failing_ids, trace_key, proposal)
+
             def run_probe(sample):
-                rollout, is_correct = self._rollout(sample, forked_agent)
+                rollout, is_correct = probe_rollout(sample, forked_agent)
                 return (is_correct, rollout.status,
                         list(rollout.agent_actions or []), list(rollout.history or []))
 
@@ -943,6 +1002,7 @@ class SkillCycleRunner:
         self,
         probe_set: List[Dict],
         probe_failing_ids: set,
+        *, trace_key: Optional[Tuple[int, int, str]] = None,
     ) -> Tuple[int, int, set]:
         """
         Run the probe set with the current (unmodified) skill library to get a
@@ -955,8 +1015,10 @@ class SkillCycleRunner:
         baseline_regressions = 0
         baseline_error_ids: set = set()
 
+        probe_rollout = self._probe_rollout(probe_set, probe_failing_ids, trace_key)
+
         def run_one(sample):
-            rollout, is_correct = self._rollout(sample, self.skill_aware_agent)
+            rollout, is_correct = probe_rollout(sample, self.skill_aware_agent)
             return is_correct, rollout.status
 
         with ThreadPoolExecutor(max_workers=self.batch_concurrency) as pool:
@@ -998,6 +1060,7 @@ class SkillCycleRunner:
         baseline_fixes: int,
         baseline_regressions: int,
         baseline_error_ids: set = frozenset(),
+        *, trace_key: Optional[Tuple[int, int, str]] = None,
     ) -> Optional[Tuple[Dict, int, int, int, int]]:
         """
         Ask the updater to revise the winning proposal to avoid regressions,
@@ -1020,7 +1083,7 @@ class SkillCycleRunner:
         revision = validated[0]
         try:
             raw_score, fixes, regressions, invalid_regr, _ = self._eval_candidate(
-                revision, probe_set, probe_failing_ids, baseline_error_ids
+                revision, probe_set, probe_failing_ids, baseline_error_ids, trace_key=trace_key
             )
             adjusted = (
                 (fixes - baseline_fixes)

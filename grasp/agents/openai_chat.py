@@ -11,11 +11,13 @@ to ``"assistant"`` on the wire so any chat model understands the transcript.
 """
 
 import json
+import time
 import urllib.error
 import urllib.request
 from typing import Any, Dict, List, Optional
 
 from ..agent import AgentClient
+from ..usage import UsageLedger
 
 _ROLE_MAP = {"agent": "assistant"}
 
@@ -29,6 +31,8 @@ class OpenAIChatAgent(AgentClient):
         temperature: float = 0.0,
         max_tokens: int = 1024,
         timeout: float = 120.0,
+        usage_ledger: Optional[UsageLedger] = None,
+        usage_role: str = "target",
         **extra: Any,
     ) -> None:
         super().__init__()
@@ -36,7 +40,11 @@ class OpenAIChatAgent(AgentClient):
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
         self.temperature = temperature
-        self.max_tokens = max_tokens
+        self.max_tokens = int(max_tokens)
+        if self.max_tokens < 1:
+            raise ValueError("max_tokens must be a positive integer")
+        self.usage_ledger = usage_ledger
+        self.usage_role = usage_role
         self.timeout = timeout
         self.extra = extra  # passed through into the request body
 
@@ -66,6 +74,33 @@ class OpenAIChatAgent(AgentClient):
             },
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-            payload = json.loads(resp.read().decode("utf-8"))
-        return payload["choices"][0]["message"]["content"] or ""
+        ledger = self.usage_ledger
+        started = time.time()
+        event = {
+            "phase": ledger.phase if ledger is not None else None,
+            "role": self.usage_role, "model": body["model"],
+            "max_tokens": body["max_tokens"], "started_at_unix": started,
+            "http_status": None, "response_id": None, "usage": {},
+            "finish_reason": None, "error_type": None,
+        }
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                event["http_status"] = resp.status
+                payload = json.loads(resp.read().decode("utf-8"))
+            event["response_id"] = payload.get("id")
+            usage = payload.get("usage") or {}
+            event["usage"] = {k: usage[k] for k in
+                              ("prompt_tokens", "completion_tokens", "total_tokens")
+                              if k in usage}
+            choice = payload["choices"][0]
+            event["finish_reason"] = choice.get("finish_reason")
+            return choice["message"]["content"] or ""
+        except Exception as exc:
+            event["error_type"] = type(exc).__name__
+            if isinstance(exc, urllib.error.HTTPError):
+                event["http_status"] = exc.code
+            raise
+        finally:
+            if ledger is not None:
+                event["elapsed_s"] = round(time.time() - started, 3)
+                ledger.record(event)

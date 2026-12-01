@@ -267,3 +267,40 @@ We are grateful to the authors of these projects for releasing their work openly
 MIT (see [`LICENSE`](LICENSE)) for the GRASP core, examples, and docs. Vendored
 benchmark code under `benchmarks/AgentBench/` and `benchmarks/FHIR-AgentBench/`
 retains its own upstream license.
+
+## Fixed SearchQA comparison
+
+Run these commands from the GRASP repository with Python 3.9+ and PyYAML.
+Export the six settings for your OpenAI-compatible provider in the same shell.
+The API key is read from `OPENAI_COMPATIBLE_API_KEY`.
+
+```bash
+export OPENAI_COMPATIBLE_BASE_URL="https://tokenhub.sensetime.com/v1"
+export OPENAI_COMPATIBLE_MODEL="deepseek-v4.1-flash-1017/huoshan_L/sfc"
+export TARGET_OPENAI_COMPATIBLE_MAX_TOKENS=131072
+export OPTIMIZER_OPENAI_COMPATIBLE_MAX_TOKENS=131072
+export SKILLOPT_WORKERS=24
+
+# Verify both request paths using one training item and one optimizer request.
+python -Bu -m benchmarks.searchqa.run --check-api
+
+# Full original run, including initial and final test, when needed.
+python -Bu -m benchmarks.searchqa.run
+```
+
+The default split directory on the CPU server is
+`/mnt/sdd3/xuancheng/code/github/SkillOpt/data/searchqa_split`. Use
+`--split-dir` to select another installation of the same data.
+GRASP uses 400 training examples to evolve the library, 200 validation examples
+to select the best epoch, and 1,400 test examples for each frozen evaluation.
+The main configuration uses five epochs, 48 examples per batch, four proposal
+calls per update, up to 36 probe examples, and seed 1.
+
+Full runs create a new model- and time-stamped directory under
+`~/searchqa-original-runs/`; API checks use `~/searchqa-verification-runs/`.
+Use `--output-root` to choose another parent. Each run records its code revision,
+split fingerprints, model settings and per-request token usage. Full runs include
+`test_before/`, `test_after/`, `skills/best/` and `phase_token_usage.json`.
+The `train_dev` total covers all training and validation calls. Each probe
+question in `probe_rows.jsonl` can be joined to `api_usage.jsonl` by probe
+evaluation ID, probe index and question ID.
